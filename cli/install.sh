@@ -50,7 +50,7 @@ gh_api() {
   http_code=$(curl -sL \
     -H "Accept: application/vnd.github+json" \
     -H "X-GitHub-Api-Version: 2022-11-28" \
-    "${AUTH_ARGS[@]}" \
+    ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} \
     -o "$out" \
     -w "%{http_code}" \
     "$url") || true
@@ -89,7 +89,7 @@ gh_download() {
   local http_code
   http_code=$(curl -sL \
     -H "Accept: application/octet-stream" \
-    "${AUTH_ARGS[@]}" \
+    ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} \
     -o "$out" \
     -w "%{http_code}" \
     "$url") || true

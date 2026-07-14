@@ -1,0 +1,119 @@
+name: deploy-mcp-as-databricks-app
+
+# Deploy the themis-lake MCP server as a Databricks App.
+#
+# The Databricks Apps runtime is a managed Ubuntu 22.04 + Python 3.11
+# environment with no BYO-container path, so we cannot deploy the MCP
+# server's GHCR image directly. Instead this workflow builds a matching
+# artifact (see the `mcp-databricks-builder` Dockerfile stage) — a
+# `themis-lake` binary and a `python-site/` directory with the same
+# libpython/glibc ABI as the Apps runtime — packages them with a rendered
+# `app.yaml`, and hands the whole thing to `databricks sync` +
+# `databricks apps deploy`.
+#
+# This is `workflow_dispatch`-only, on purpose. Publishing an updated MCP
+# server image to GHCR (via release-mcp-themis-lake.yml) does not
+# automatically imply the Databricks App should be redeployed to the
+# caller's workspace: the workspace host, app name, and wiki source are
+# all deployment-specific. To ship a new build, run this workflow manually
+# with the version to deploy.
+#
+# The `workspace_host` input is required and has no default — every fork
+# points at its own Databricks workspace and we won't hardcode one here.
+#
+# Auth: the workflow uses `DATABRICKS_TOKEN` (a repo/environment secret,
+# typically a service-principal PAT) with the given host. The interactive
+# `databricks auth login` flow is not available in CI.
+#
+# The one runtime secret the server itself needs is `THEMIS_GIT_TOKEN`,
+# passed as a GitHub Actions secret. The workflow's provision step creates
+# the Databricks secret scope + secret and grants the app read access on
+# it (idempotent — safe to re-run) so app.yaml's `valueFrom: themis-git-token`
+# resolves at runtime.
+
+on:
+  workflow_dispatch:
+    inputs:
+      workspace_host:
+        description: "Databricks workspace host, e.g. https://dbc-xxxxxxxx-yyyy.cloud.databricks.com"
+        required: true
+      app_name:
+        description: "Databricks App name. The Databricks docs recommend an mcp- prefix so the app is discoverable in the AI Playground."
+        required: true
+        default: "mcp-themis-lake"
+      version:
+        description: "Version of the MCP server to deploy, e.g. 0.2.0. Used only to name the tarball; the workflow always builds from HEAD of the checked-out ref."
+        required: true
+      # git_owner/git_repo/git_branch default to the repo the workflow is
+      # running in (github.repository_owner / .repository.name / .ref_name).
+      # workflow_dispatch `default:` can't hold `${{ ... }}` expressions, so
+      # the fallback lives in the step env blocks below. Leave these blank
+      # to deploy reading from the current repo + branch; set them to point
+      # the deployed server at a different fork.
+      git_owner:
+        description: "GitHub owner the deployed MCP server reads its wiki from. Defaults to the current repo's owner."
+        required: false
+      git_repo:
+        description: "GitHub repo the deployed MCP server reads its wiki from. Defaults to the current repo."
+        required: false
+      git_branch:
+        description: "Branch the deployed MCP server reads its wiki from. Defaults to the branch the workflow ran on."
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ubuntu-latest is native linux/amd64 (same platform the artifact
+      # targets), so QEMU emulation isn't needed. Buildx alone is enough
+      # for the `docker build --platform linux/amd64 ...` in
+      # `make mcp-databricks-package`.
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Build the Ubuntu 22.04 / Python 3.11 artifact and package it into a
+      # tarball. `envsubst` is available on ubuntu-latest by default. The
+      # target reads the THEMIS_GIT_* values from env and bakes them into
+      # the rendered app.yaml; the token stays a `valueFrom` reference and
+      # is resolved by Databricks at runtime.
+      - name: Package deploy artifact
+        env:
+          VERSION: ${{ github.event.inputs.version }}
+          THEMIS_GIT_OWNER: ${{ github.event.inputs.git_owner || github.repository_owner }}
+          THEMIS_GIT_REPO: ${{ github.event.inputs.git_repo || github.event.repository.name }}
+          THEMIS_GIT_BRANCH: ${{ github.event.inputs.git_branch || github.ref_name }}
+        run: make mcp-databricks-package
+
+      # Local smoke: bring up the packaged binary on 127.0.0.1:8000 and hit
+      # /mcp with initialize + tools/list. A broken package fails here
+      # rather than in the workspace. This is the same target you can run
+      # by hand locally as `make mcp-databricks-smoke`.
+      - name: Smoke test packaged binary
+        run: make mcp-databricks-smoke
+
+      - name: Install databricks CLI
+        run: |
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/databricks/setup-cli/main/install.sh | sh
+
+      # Idempotent: ensures the secret scope + secret + app + resource
+      # grant exist, then syncs and deploys the packaged artifact. Token
+      # rotation only requires bumping the THEMIS_GIT_TOKEN Actions secret
+      # and re-running this workflow.
+      - name: Deploy MCP server as Databricks App
+        env:
+          DATABRICKS_HOST: ${{ github.event.inputs.workspace_host }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+          VERSION: ${{ github.event.inputs.version }}
+          APP_NAME: ${{ github.event.inputs.app_name }}
+          THEMIS_GIT_TOKEN: ${{ secrets.THEMIS_GIT_TOKEN }}
+          THEMIS_GIT_OWNER: ${{ github.event.inputs.git_owner || github.repository_owner }}
+          THEMIS_GIT_REPO: ${{ github.event.inputs.git_repo || github.event.repository.name }}
+          THEMIS_GIT_BRANCH: ${{ github.event.inputs.git_branch || github.ref_name }}
+        run: make mcp-databricks-deploy

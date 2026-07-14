@@ -1,0 +1,244 @@
+name: release-mcp-ai-dev-kit
+
+# Build and publish the ai-dev-kit MCP server image to GHCR.
+#
+# Release path:
+#
+#   1. Maintainer runs `make release-ai-dev-kit VERSION=0.1.12` locally.
+#      The version MUST equal the upstream `AI_DEV_KIT_REF` in
+#      mcp-servers/ai-dev-kit/Dockerfile (minus the `v` prefix) — the
+#      wrapper image tracks the upstream ref exactly, no independent
+#      version. That opens a PR from `release/ai-dev-kit-v0.1.12` into
+#      master; if the caller bumped `AI_DEV_KIT_REF` first, that bump
+#      is part of the same commit.
+#   2. A reviewer approves and merges the PR.
+#   3. This workflow fires on the merge (filtered on the head branch),
+#      builds + pushes the image, smoke-tests it, and only then pushes
+#      the `ai-dev-kit-v0.1.12` tag.
+#
+# Tag-at-the-end mirrors release-mcp-themis-lake.yml: a failed build leaves no tag,
+# and a follow-up fix to master + workflow_dispatch retry rebuilds from
+# the new HEAD.
+#
+# Forks inherit this workflow as-is. Each fork's image is published to
+# `ghcr.io/<fork-owner>/<fork-repo-name>/ai-dev-kit` — the workflow reads
+# `${{ github.repository }}` at run time, so nothing needs to be edited
+# in the fork.
+#
+# `workflow_dispatch` exists for one-off rebuilds against an arbitrary
+# branch (backporting a Dockerfile fix without re-cutting the upstream
+# ref) or for re-running an already-merged release commit.
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to (re)publish, e.g. 0.1.12 — without the ai-dev-kit-v prefix. Leave blank for an ad-hoc rebuild."
+        required: false
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  # Resolve version, verify it matches AI_DEV_KIT_REF. Also emits the
+  # image path (`ghcr.io/<owner>/<repo>/ai-dev-kit`) as an output — the
+  # publish + smoke jobs read it so the exact same reference flows
+  # through the pipeline instead of being re-derived in each job.
+  resolve:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.merged == true &&
+       startsWith(github.event.pull_request.head.ref, 'release/ai-dev-kit-v'))
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      pushed: ${{ steps.resolve.outputs.pushed }}
+      image: ${{ steps.resolve.outputs.image }}
+    steps:
+      - name: Checkout merged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Resolve version
+        id: resolve
+        env:
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          DISPATCH_VERSION: ${{ github.event.inputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -n "$DISPATCH_VERSION" ]; then
+            version="$DISPATCH_VERSION"
+          elif [ -n "${BRANCH:-}" ]; then
+            # release/ai-dev-kit-vX.Y.Z → X.Y.Z
+            version="${BRANCH#release/ai-dev-kit-v}"
+          else
+            version=""
+          fi
+          sha="$(git rev-parse HEAD)"
+          # GHCR paths must be lowercase — normalise the repo owner/name.
+          image="ghcr.io/$(echo "$REPO" | tr '[:upper:]' '[:lower:]')/ai-dev-kit"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          if [ -z "$version" ]; then
+            echo "version=" >> "$GITHUB_OUTPUT"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            echo "✗ could not parse version from '$BRANCH' / '$DISPATCH_VERSION'"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=ai-dev-kit-v$version" >> "$GITHUB_OUTPUT"
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
+
+      # The wrapper image tracks the upstream release exactly. If the
+      # release branch is `ai-dev-kit-v0.1.12` the Dockerfile's
+      # `ARG AI_DEV_KIT_REF=v0.1.12` must match — otherwise the image
+      # would carry a version tag that doesn't correspond to the code
+      # inside it.
+      - name: Verify Dockerfile AI_DEV_KIT_REF matches
+        if: steps.resolve.outputs.version != ''
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+        run: |
+          ref=$(awk -F= '/^ARG AI_DEV_KIT_REF=/ {print $2; exit}' mcp-servers/ai-dev-kit/Dockerfile)
+          expected="v$VERSION"
+          if [ "$ref" != "$expected" ]; then
+            echo "✗ mcp-servers/ai-dev-kit/Dockerfile has AI_DEV_KIT_REF=$ref, expected $expected"
+            exit 1
+          fi
+
+  publish:
+    needs: resolve
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout resolved commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ needs.resolve.outputs.image }}
+          tags: |
+            type=raw,value=v${{ needs.resolve.outputs.version }},enable=${{ needs.resolve.outputs.version != '' }}
+            type=raw,value=latest,enable=${{ needs.resolve.outputs.version != '' }}
+            type=raw,value=manual-${{ github.run_id }},enable=${{ needs.resolve.outputs.version == '' }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: mcp-servers/ai-dev-kit
+          file: mcp-servers/ai-dev-kit/Dockerfile
+          # linux/amd64 only — plutoprint (transitive dep of
+          # databricks-tools-core) has no arm64 wheels, so an arm64
+          # build would have to compile plutobook's C/C++ deps from
+          # source. Not worth the QEMU cost. Apple Silicon users run
+          # this image under emulation.
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  # Smoke-test the published image by driving MCP initialize over
+  # stdio. Docker auto-pulls the tag we just pushed. No Databricks
+  # creds are required — the initialize handshake happens before the
+  # server touches the Databricks API, so a bogus token is enough to
+  # confirm the entrypoint runs.
+  smoke:
+    needs: [resolve, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve image tag
+        id: tag
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          IMAGE: ${{ needs.resolve.outputs.image }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ -n "$VERSION" ]; then
+            echo "ref=$IMAGE:v$VERSION" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=$IMAGE:manual-$RUN_ID" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Pull image
+        run: docker pull ${{ steps.tag.outputs.ref }}
+
+      - name: Smoke test — initialize responds
+        env:
+          IMAGE: ${{ steps.tag.outputs.ref }}
+        run: |
+          set -euo pipefail
+          REQUEST='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}'
+          RESPONSE=$(printf '%s\n' "$REQUEST" | docker run --rm -i \
+            -e DATABRICKS_HOST=https://smoke.invalid \
+            -e DATABRICKS_TOKEN=smoke-token \
+            "$IMAGE" 2>/dev/null | head -1)
+          echo "$RESPONSE"
+          echo "$RESPONSE" | grep -q '"protocolVersion"' \
+            || { echo "✗ initialize did not return a protocolVersion"; exit 1; }
+          echo "✓ smoke test passed"
+
+  # Only runs after the image is published and smoke-tested. Same
+  # tag-at-the-end pattern as release-mcp-themis-lake.yml — a broken build leaves
+  # no tag to clean up.
+  tag:
+    needs: [resolve, publish, smoke]
+    if: needs.resolve.outputs.pushed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout resolved commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Push tag
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if git rev-parse "$TAG" >/dev/null 2>&1; then
+            echo "tag $TAG already exists — leaving it alone"
+            exit 0
+          fi
+          git tag -a "$TAG" -m "ai-dev-kit mcp wrapper $VERSION"
+          git push origin "$TAG"

@@ -1,0 +1,63 @@
+# MCP server manifest consumed by `themis mcp configure`.
+#
+# This server ships as a Docker image published to GHCR by the
+# `release-mcp-ai-dev-kit` workflow; docker pulls it lazily on the
+# first `docker run`, so end users don't need a local `docker build`.
+# Forks that publish their own image should update the reference below
+# to point at their own registry path.
+#
+# Auth: creds are resolved from the caller's ~/.databrickscfg profile
+# on every launch, so short-lived OAuth tokens are refreshed each
+# session rather than pinned to whatever was in the env when the MCP
+# config was written. The wrapper sources `~/.themis/config` (same
+# env-file that holds THEMIS_GIT_* values, managed by
+# `themis config set --databricks-profile NAME`) to discover which
+# profile to use, then shells out to the host `databricks` CLI to read
+# the profile's host and mint an access token before exec'ing docker.
+#
+# `${HOME}` in args is resolved at configure time so the absolute path
+# to `~/.themis/config` ends up baked into the per-host MCP config —
+# MCP hosts disagree on whether command/args do env expansion.
+#
+# Host prerequisites: `databricks` CLI installed and the selected
+# profile authenticated (`databricks auth login --profile <name>`),
+# plus a profile name recorded in `~/.themis/config` via
+# `themis config set --databricks-profile <name>`. No `jq` required —
+# the wrapper parses with `sed`.
+
+name = "ai-dev-kit"
+
+[transport.stdio]
+command = "sh"
+# TOML literal string ('''…''') — no escape processing, so shell
+# quoting and sed backreferences stay legible. The `${HOME}` inside is
+# resolved at configure time by the CLI, not by TOML.
+args = [
+    "-c",
+    '''
+set -a
+. ${HOME}/.themis/config
+set +a
+H=$(databricks auth describe --profile "$DATABRICKS_CONFIG_PROFILE" 2>/dev/null \
+    | sed -n 's|.*host: *\(https://[^ ]*\).*|\1|p' | head -1)
+T=$(databricks auth token --profile "$DATABRICKS_CONFIG_PROFILE" \
+    | sed -n 's/.*"access_token": *"\([^"]*\)".*/\1/p')
+exec docker run --rm -i --platform linux/amd64 \
+    -e DATABRICKS_HOST="$H" \
+    -e DATABRICKS_TOKEN="$T" \
+    ghcr.io/epilif1017a/themis-lake/ai-dev-kit:latest
+''',
+]
+# opencode-only: bump the MCP request timeout (default 5s) so the
+# amd64-emulated container has time to boot on Apple Silicon —
+# FastMCP + Python startup under Rosetta takes ~30s. Claude and VS
+# Code entries silently drop this field.
+timeout = 60000
+
+# Streamable-HTTP transport — example. Use this when the server is
+# hosted behind an HTTP endpoint instead of being launched per-session
+# via Docker. Replace the URL with wherever you've deployed it and the
+# auth header with whatever your deployment expects.
+[transport.http]
+url = "https://ai-dev-kit.internal/mcp"
+headers = { Authorization = "Bearer ${AI_DEV_KIT_TOKEN}" }

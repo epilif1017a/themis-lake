@@ -1,0 +1,15 @@
+[project]
+name = "themis-tools"
+version = "0.1.0"
+description = "Python helpers invoked from the themis-lake MCP server via PyO3."
+requires-python = ">=3.10"
+dependencies = [
+    "cowsay>=6.1",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["themis_tools"]

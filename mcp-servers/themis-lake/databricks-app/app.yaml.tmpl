@@ -1,0 +1,60 @@
+# Manifest for deploying the themis-lake MCP server as a Databricks App —
+# TEMPLATE.
+#
+# `make mcp-databricks-package` renders this file into `app.yaml` inside
+# the deploy tarball via `envsubst`, filling `THEMIS_GIT_OWNER`,
+# `THEMIS_GIT_REPO`, and `THEMIS_GIT_BRANCH` from the environment. Those
+# three point at the GitHub source the deployed MCP server reads its wiki
+# from; treating them as workflow inputs (not secrets) keeps the deployed
+# server configurable without a secret-scope round trip for values that
+# aren't sensitive.
+#
+# The one secret — `THEMIS_GIT_TOKEN` — is resolved by Databricks at
+# runtime via `valueFrom`, so it never lands in the packaged artifact.
+# Rotating the token means updating the secret in Databricks and
+# restarting the app, no redeploy.
+#
+# The Databricks Apps runtime is a managed Ubuntu 22.04 + Python 3.11
+# environment; the `themis-lake` binary and `python-site/` in this tarball
+# are built against that same ABI (see the `mcp-databricks-builder` stage
+# in the Dockerfile).
+
+# Databricks Apps workspace files don't preserve Unix exec bits, so we
+# chmod the binary at startup before exec'ing it. `set -e` fails loudly
+# with a shell diagnostic if `./themis-lake` isn't at the process CWD
+# (documented today as source-code-path); `exec` replaces the shell so
+# SIGTERM from the platform reaches the binary directly.
+command:
+  - sh
+  - -c
+  - |
+    set -e
+    if [ ! -f ./themis-lake ]; then
+      echo "themis-lake binary not found at CWD ($(pwd)); check source-code-path" >&2
+      exit 1
+    fi
+    chmod +x ./themis-lake
+    exec ./themis-lake
+
+env:
+  - name: THEMIS_TRANSPORT
+    value: http
+  # THEMIS_HTTP_HOST / THEMIS_HTTP_PORT are intentionally omitted:
+  #   - HOST defaults to 0.0.0.0 in transport_from_env(), which is what
+  #     Databricks Apps expects.
+  #   - PORT falls back to $DATABRICKS_APP_PORT (injected by the platform)
+  #     when THEMIS_HTTP_PORT is unset — see src/config.rs. Setting either
+  #     explicitly here would override the platform-injected port and
+  #     break ingress routing if the runtime ever rotates it.
+  - name: THEMIS_SOURCE
+    value: github
+  - name: THEMIS_PYTHON_SITE
+    value: ./python-site
+  - name: THEMIS_GIT_OWNER
+    value: "${THEMIS_GIT_OWNER}"
+  - name: THEMIS_GIT_REPO
+    value: "${THEMIS_GIT_REPO}"
+  - name: THEMIS_GIT_BRANCH
+    value: "${THEMIS_GIT_BRANCH}"
+  - name: THEMIS_GIT_TOKEN
+    valueFrom: themis-git-token

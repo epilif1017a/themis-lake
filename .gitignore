@@ -1,0 +1,10 @@
+.claude
+.databricks
+.opencode
+/opencode*.json
+/AGENTS.md
+databricks.yml
+.venv
+tools/target/
+.DS_Store
+*.tar.gz

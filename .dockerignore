@@ -1,0 +1,10 @@
+**/target/
+.git/
+**/*.md
+!wiki/**/*.md
+!skills/**/*.md
+**/.gitignore
+**/.dockerignore
+mcp-servers/themis-lake/Dockerfile
+# tests/ is included so the dev stage can run cargo test inside Docker.
+ui/

@@ -1,0 +1,10 @@
+{
+  "rust-analyzer.linkedProjects": [
+    "mcp-servers/themis-lake/Cargo.toml",
+    "cli/Cargo.toml"
+  ],
+  "python.analysis.extraPaths": [
+    "mcp-servers/themis-lake/python"
+  ],
+  "python-envs.workspaceSearchPaths": ["./**/.venv", "./**/**/.venv"]
+}

@@ -1,0 +1,54 @@
+# MCP server manifest consumed by `themis mcp configure`.
+# The CLI reads this file and writes an entry into the target's MCP
+# config (Claude Code's `.mcp.json`, VS Code's `.vscode/mcp.json`,
+# opencode's `opencode.json`, etc.).
+#
+# Pick which transport to wire up with `--transport stdio|http`.
+
+name = "themis-lake"
+
+# stdio — the MCP client launches a Docker container per session; the
+# server reads wiki + skills from GitHub at runtime (THEMIS_SOURCE=github
+# is baked into the image).
+#
+# All four THEMIS_GIT_* variables the server needs come in via
+# `docker run --env-file ~/.themis/config`. The same file is managed by
+# `themis config set …` and read by the CLI, so the CLI and server share
+# a single source of truth — no `-e GITHUB_TOKEN` plumbing per host.
+#
+# `${HOME}` in args is expanded by `themis mcp configure` at write time:
+# MCP hosts disagree on whether command/args support env expansion, so we
+# bake the absolute path into the per-user JSON.
+[transport.stdio]
+command = "sh"
+args = [
+    "-c",
+    "docker run --rm -i --platform linux/amd64 --env-file ${HOME}/.themis/config ghcr.io/epilif1017a/themis-lake:latest",
+]
+
+# Streamable-HTTP transport — example.
+#
+# SECURITY: the server itself performs zero request authentication. Do NOT
+# expose the http transport to the network without a fronting auth
+# gateway; this transport is only safe behind a proxy that authenticates
+# and authorises callers (Databricks Apps' SSO, an API gateway, an SSO
+# reverse proxy, etc.). Anyone who can reach the /mcp endpoint can invoke
+# every tool, including the embedded-Python one.
+#
+# When deployed as a Databricks App, the URL takes the form
+# `https://<app-name>-<workspace-id>.<region>.databricksapps.com/mcp` —
+# fetch the exact host from `databricks apps get <app-name>`. Databricks'
+# SSO gateway fronts the endpoint; MCP hosts that know the Databricks
+# OAuth flow (e.g. AI Playground) attach a bearer token automatically.
+# For plain HTTP clients (Claude Code, opencode, VS Code Copilot Chat),
+# the `Authorization: Bearer ${DATABRICKS_TOKEN}` header below carries
+# the caller's Databricks access token — `themis mcp configure` rewrites
+# `${DATABRICKS_TOKEN}` into the target host's env-substitution dialect
+# (`${env:...}` for VS Code, `{env:...}` for opencode, `${...}` for
+# Claude). 
+# The entry below is just an example. It should be replaced with the real
+# deployment location of the forked themis-lake project for your specific
+# context.
+[transport.http]
+url = "https://<app-name>-<workspace-id>.<region>.databricksapps.com/mcp"
+headers = { Authorization = "Bearer ${DATABRICKS_TOKEN}" }

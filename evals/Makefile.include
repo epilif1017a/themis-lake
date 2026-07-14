@@ -1,0 +1,55 @@
+# evals/Makefile.include — assistant-behavior eval targets.
+#
+# Included from the repo-root Makefile via `include evals/Makefile.include`.
+# Local-first; see evals/README.md. `evals-up` runs the preflight (which
+# checks and, for the installable deps, installs them after a prompt) then
+# starts the eval MCP container. Under CI the preflight runs unattended
+# (`--yes`). `evals-run` shells out to promptfoo via npx — no global install.
+#
+# Paths are relative to the repo root (where make is invoked), not to this
+# file, so the recipes work unchanged when included from the root Makefile.
+#
+# The eval model is fixed in evals/opencode.json — edit it there to switch
+# models.
+#
+# Run a single test with TEST=<regex> (matched against the test description),
+# e.g. `make evals-run TEST=E3` or `make evals-run TEST='data contract'`.
+# Omit TEST to run the whole suite.
+#
+# Set LOG_LEVEL=<level> to control logging for BOTH promptfoo and opencode at
+# once (e.g. `info`, `debug`). The value is case-normalised: promptfoo wants a
+# lowercase LOG_LEVEL (an unrecognised value like `DEBUG` is silently ignored,
+# leaving only the progress bar), while opencode's `--log-level` wants
+# uppercase (set via OPENCODE_LOG_LEVEL). LOG_LEVEL=debug also adds promptfoo's
+# `--verbose`, which replaces the progress bar with per-test prompt/response and
+# debug logs. Unset = each tool's own default.
+# e.g. `make evals-run TEST=E1 LOG_LEVEL=debug`.
+
+.PHONY: evals-up evals-run evals-smoke evals-down
+
+evals-up:
+	@bash evals/preflight.sh $(if $(CI),--yes,)
+	@bash evals/mcp-up.sh
+
+evals-run: evals-up
+	@set -euo pipefail; \
+	trap 'bash evals/mcp-down.sh' EXIT; \
+	verbose=""; \
+	if [ -n "$(LOG_LEVEL)" ]; then \
+	  export LOG_LEVEL="$$(printf '%s' "$(LOG_LEVEL)" | tr '[:upper:]' '[:lower:]')"; \
+	  export OPENCODE_LOG_LEVEL="$$(printf '%s' "$(LOG_LEVEL)" | tr '[:lower:]' '[:upper:]')"; \
+	  [ "$$LOG_LEVEL" = "debug" ] && verbose="--verbose"; \
+	fi; \
+	npx --yes promptfoo eval -c evals/promptfooconfig.yaml -j 1 $$verbose \
+	  $(if $(TEST),--filter-pattern "$(TEST)",); \
+	echo "→ inspect results visually with: npx promptfoo view"
+
+# One fixed prompt through the full opencode → Ollama → themis-lake MCP loop,
+# bypassing promptfoo. The quickest e2e check that everything is wired up: a
+# single-turn knowledge question that forces exactly one wiki lookup and a
+# short answer (fast even on the small model), not a multi-step build.
+evals-smoke: evals-up
+	@bash evals/run-opencode.sh "Per the themis-lake wiki standards, which framework must internal Databricks pipelines be implemented with, and which approach (DLT / Lakeflow SDP) is explicitly forbidden? Answer in two or three sentences and cite the standard."
+
+evals-down:
+	@bash evals/mcp-down.sh

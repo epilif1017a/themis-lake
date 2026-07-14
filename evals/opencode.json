@@ -1,0 +1,73 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "ollama/qwen3.5:4b",
+  "instructions": [
+    "instructions/AGENTS.md"
+  ],
+  "skills": {
+    "paths": [
+      "../skills"
+    ]
+  },
+  "provider": {
+    "ollama": {
+      "npm": "ollama-ai-provider-v2",
+      "name": "Ollama (local, native)",
+      "options": {
+        "baseURL": "http://127.0.0.1:11434/api"
+      },
+      "models": {
+        "qwen3.5:4b": {
+          "options": {
+            "keep_alive": "30m",
+            "num_ctx": 32768,
+            "num_batch": 512,
+            "num_gpu": 999,
+            "flash_attention": true
+          }
+        },
+        "gemma4:12b-mlx": {
+          "options": {
+            "keep_alive": "30m",
+            "num_ctx": 32768,
+            "num_batch": 512,
+            "num_gpu": 999,
+            "flash_attention": true
+          }
+        }
+      }
+    }
+  },
+  "mcp": {
+    "ai-dev-kit": {
+      "enabled": false
+    },
+    "themis-lake": {
+      "type": "remote",
+      "url": "http://127.0.0.1:8000/mcp",
+      "enabled": true
+    }
+  },
+  "agent": {
+    "eval": {
+      "description": "themis-lake eval agent: grounds answers in the themis-lake knowledge and returns one complete answer without asking questions, planning, or editing files.",
+      "mode": "primary",
+      "temperature": 0.1,
+      "prompt": "{file:../agents/lakehouse.agent.md}",
+      "permission": {
+        "edit": "deny",
+        "bash": "deny",
+        "question": "deny",
+        "task": "deny",
+        "webfetch": "allow",
+        "websearch": "allow",
+        "read": "allow",
+        "grep": "allow",
+        "glob": "allow",
+        "skill": {
+          "*": "allow"
+        }
+      }
+    }
+  }
+}

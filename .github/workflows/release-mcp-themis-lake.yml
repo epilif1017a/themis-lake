@@ -1,0 +1,254 @@
+name: release-mcp-themis-lake
+
+# Build and publish the themis-lake MCP server image to GHCR.
+#
+# Release path:
+#
+#   1. Maintainer runs `make release-mcp VERSION=X.Y.Z` locally.
+#      That opens a PR from `release/mcp-server-vX.Y.Z` into master
+#      with the Cargo.toml bump.
+#   2. A reviewer approves and merges the PR.
+#   3. This workflow fires on the merge (filtered on the head branch),
+#      runs the test suite, builds + pushes the image, and only then
+#      pushes the `mcp-server-vX.Y.Z` tag.
+#
+# Tag-at-the-end mirrors release-cli.yml: a failed build leaves no tag,
+# and a follow-up fix to master + workflow_dispatch retry rebuilds from
+# the new HEAD.
+#
+# Forks inherit this workflow as-is. Each fork's image is published to
+# `ghcr.io/<fork-owner>/<fork-repo-name>` — the workflow reads
+# `${{ github.repository_owner }}` and the repo name at run time, so
+# nothing needs to be edited in the fork.
+#
+# `workflow_dispatch` exists for one-off rebuilds against an arbitrary
+# branch (backporting a Dockerfile fix without cutting a new version),
+# or for re-running an already-merged release commit.
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to (re)publish, e.g. 0.2.0 — without the mcp-server-v prefix. Leave blank for an ad-hoc rebuild."
+        required: false
+      branch:
+        description: "Branch the server reads wiki + skills from at runtime"
+        required: true
+        default: "master"
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  # Resolve version, verify Cargo.toml, run tests. The resolved SHA
+  # flows into the publish job so the image build and (optional) tag
+  # push both land on the exact tree this job validated.
+  resolve:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.merged == true &&
+       startsWith(github.event.pull_request.head.ref, 'release/mcp-server-v'))
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      pushed: ${{ steps.resolve.outputs.pushed }}
+    steps:
+      - name: Checkout merged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Resolve version
+        id: resolve
+        env:
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          DISPATCH_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -n "$DISPATCH_VERSION" ]; then
+            version="$DISPATCH_VERSION"
+          elif [ -n "${BRANCH:-}" ]; then
+            # release/mcp-server-vX.Y.Z → X.Y.Z
+            version="${BRANCH#release/mcp-server-v}"
+          else
+            version=""
+          fi
+          sha="$(git rev-parse HEAD)"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if [ -z "$version" ]; then
+            echo "version=" >> "$GITHUB_OUTPUT"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            echo "✗ could not parse version from '$BRANCH' / '$DISPATCH_VERSION'"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=mcp-server-v$version" >> "$GITHUB_OUTPUT"
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Verify Cargo.toml matches
+        if: steps.resolve.outputs.version != ''
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+        run: |
+          cargo_version=$(awk -F\" '/^version *=/ {print $2; exit}' mcp-servers/themis-lake/Cargo.toml)
+          if [ "$cargo_version" != "$VERSION" ]; then
+            echo "✗ mcp-servers/themis-lake/Cargo.toml has version=\"$cargo_version\", expected \"$VERSION\""
+            exit 1
+          fi
+
+      - name: Set up QEMU
+        if: steps.resolve.outputs.version != ''
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Buildx
+        if: steps.resolve.outputs.version != ''
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build dev image
+        if: steps.resolve.outputs.version != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: mcp-servers/themis-lake/Dockerfile
+          target: dev
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: themis-lake:dev
+
+      - name: Test inside dev image
+        if: steps.resolve.outputs.version != ''
+        run: >
+          docker run --rm themis-lake:dev
+          cargo test --manifest-path mcp-servers/themis-lake/Cargo.toml
+
+  publish:
+    needs: resolve
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout resolved commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=v${{ needs.resolve.outputs.version }},enable=${{ needs.resolve.outputs.version != '' }}
+            type=raw,value=latest,enable=${{ needs.resolve.outputs.version != '' }}
+            type=raw,value=manual-${{ github.run_id }},enable=${{ needs.resolve.outputs.version == '' }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: mcp-servers/themis-lake/Dockerfile
+          target: runtime
+          # linux/amd64 only for now: the runtime image is built FROM
+          # python:3.14-slim-bookworm which is multi-arch, but PyO3 + uv
+          # cross-builds via QEMU are slow and brittle. Forkers who need
+          # arm64 should add `,linux/arm64` here.
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  # Smoke-test the published runtime image by speaking real JSON-RPC over
+  # stdio. Runs against the local filesystem (THEMIS_SOURCE=local) so no
+  # GitHub token is required — the repo is checked out and passed as the
+  # content root. Gating tag creation on this job means a broken image
+  # never gets a version tag.
+  smoke:
+    needs: [resolve, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout resolved commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull runtime image
+        run: docker pull ghcr.io/${{ github.repository }}:${{ needs.resolve.outputs.version != '' && format('v{0}', needs.resolve.outputs.version) || format('manual-{0}', github.run_id) }}
+
+      - name: Smoke test — tools/list responds
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}:${{ needs.resolve.outputs.version != '' && format('v{0}', needs.resolve.outputs.version) || format('manual-{0}', github.run_id) }}
+          REPO_ROOT: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          REQUEST='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}
+          {"jsonrpc":"2.0","method":"notifications/initialized"}
+          {"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+          RESPONSE=$(printf '%s\n' "$REQUEST" | docker run --rm -i \
+            -e THEMIS_SOURCE=local \
+            -e THEMIS_LOCAL_ROOT=/repo \
+            -v "$REPO_ROOT:/repo:ro" \
+            "$IMAGE" 2>/dev/null)
+          echo "$RESPONSE"
+          echo "$RESPONSE" | grep -q '"answer_from_wiki"' \
+            || { echo "✗ tools/list did not include answer_from_wiki"; exit 1; }
+          echo "✓ smoke test passed"
+
+  # Only runs after the image is published and smoke-tested. Putting tag
+  # creation here means a failed build or smoke test leaves no tag to clean
+  # up — re-trigger the workflow against the same ref to rebuild + tag once
+  # everything is green.
+  tag:
+    needs: [resolve, publish, smoke]
+    if: needs.resolve.outputs.pushed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout resolved commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Push tag
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if git rev-parse "$TAG" >/dev/null 2>&1; then
+            echo "tag $TAG already exists — leaving it alone"
+            exit 0
+          fi
+          git tag -a "$TAG" -m "themis-lake mcp server $VERSION"
+          git push origin "$TAG"

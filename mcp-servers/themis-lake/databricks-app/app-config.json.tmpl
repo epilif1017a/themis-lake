@@ -1,0 +1,15 @@
+{
+  "name": "${APP_NAME}",
+  "description": "themis-lake MCP server deployed as a Databricks App",
+  "resources": [
+    {
+      "name": "${SECRET_KEY}",
+      "description": "GitHub PAT the MCP server uses to read its wiki",
+      "secret": {
+        "scope": "${SCOPE}",
+        "key": "${SECRET_KEY}",
+        "permission": "READ"
+      }
+    }
+  ]
+}

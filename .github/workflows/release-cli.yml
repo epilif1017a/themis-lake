@@ -1,0 +1,221 @@
+name: release-cli
+
+# Release path:
+#
+#   1. Maintainer runs `make release-cli VERSION=X.Y.Z` locally.
+#      That opens a PR from `release/cli-vX.Y.Z` into master with the
+#      Cargo.toml bump + changelog stamp.
+#   2. A reviewer approves and merges the PR.
+#   3. This workflow fires on the merge (filtered on the head branch),
+#      runs the test suite, builds binaries on every target, and only
+#      then pushes the `cli-vX.Y.Z` tag and creates the GitHub Release.
+#
+# Tag-at-the-end is deliberate. If a test or build fails, no tag is
+# pushed — a follow-up fix to master + a workflow_dispatch retry will
+# rebuild from the new HEAD and tag once green. The previous
+# tag-then-build flow pinned retries to a stale commit and required a
+# manual tag move to recover.
+#
+# `workflow_dispatch` stays as an escape hatch for re-running against
+# an already-merged release commit (pass the version explicitly).
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to (re)publish, e.g. 0.2.0 — without the cli-v prefix"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  # Resolve the version and verify Cargo.toml matches. Cheap job, no
+  # Rust toolchain — the test suite runs inside the linux x86_64 matrix
+  # entry below where the toolchain is already installed for the build.
+  # The resolved SHA flows into every downstream job so the matrix
+  # builds and the final tag push all land on the exact same tree.
+  resolve:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.merged == true &&
+       startsWith(github.event.pull_request.head.ref, 'release/cli-v'))
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - name: Checkout merged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Resolve version
+        id: resolve
+        env:
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          DISPATCH_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -n "$DISPATCH_VERSION" ]; then
+            version="$DISPATCH_VERSION"
+          else
+            # release/cli-vX.Y.Z → X.Y.Z
+            version="${BRANCH#release/cli-v}"
+          fi
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            echo "✗ could not parse version from '$BRANCH' / '$DISPATCH_VERSION'"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=cli-v$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Verify Cargo.toml matches
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+        run: |
+          cargo_version=$(awk -F\" '/^version *=/ {print $2; exit}' cli/Cargo.toml)
+          if [ "$cargo_version" != "$VERSION" ]; then
+            echo "✗ cli/Cargo.toml has version=\"$cargo_version\", expected \"$VERSION\""
+            exit 1
+          fi
+
+  build:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          # x86_64 Mac builds cross-compile from the Apple Silicon
+          # runner: Rust supports macOS Tier-1 in both directions and
+          # Apple clang handles both arches natively. GitHub retired
+          # the macos-13 Intel runner for OSS in October 2025.
+          - os: macos-14
+            target: x86_64-apple-darwin
+            archive: tar.gz
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            linker: aarch64-linux-gnu-gcc
+            apt: gcc-aarch64-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout resolved commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cross linker (linux aarch64)
+        if: matrix.apt != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.apt }}
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli
+          key: ${{ matrix.target }}
+
+      # Tests run once, on the host-target Linux runner — cheaper than
+      # spinning up a separate `resolve`-style job that would have to
+      # install Rust just to run them. Skipped on other targets because
+      # the suite is host-only (no cross-runtime).
+      - name: Test (linux x86_64 only — host-only suite)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: make cli-test
+
+      - name: Build release binary
+        shell: bash
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
+        run: make cli-build TARGET=${{ matrix.target }}
+
+      - name: Package archive (tar.gz)
+        if: matrix.archive == 'tar.gz'
+        run: make cli-package TARGET=${{ matrix.target }}
+
+      # Windows packaging stays inline. Make + PowerShell on
+      # windows-latest is workable but doesn't earn its keep for three
+      # lines that don't change.
+      - name: Package archive (zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $stage = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP "stage") -Force
+          Copy-Item "cli/target/${{ matrix.target }}/release/themis.exe" "$stage/themis.exe"
+          Compress-Archive -Path "$stage/themis.exe" -DestinationPath "themis-${{ matrix.target }}.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: themis-${{ matrix.target }}
+          path: |
+            themis-${{ matrix.target }}.tar.gz
+            themis-${{ matrix.target }}.zip
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Only runs if every build succeeded. Pushes the tag, then creates the
+  # GitHub Release with every uploaded artifact attached. Putting tag
+  # creation here (rather than before the matrix) means a failed build
+  # leaves nothing to clean up — re-triggering the workflow rebuilds
+  # from the current HEAD of master.
+  release:
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout resolved commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Push tag
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if git rev-parse "$TAG" >/dev/null 2>&1; then
+            echo "tag $TAG already exists — leaving it alone"
+            exit 0
+          fi
+          git tag -a "$TAG" -m "themis cli $VERSION"
+          git push origin "$TAG"
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve.outputs.tag }}
+          files: |
+            artifacts/**/themis-*.tar.gz
+            artifacts/**/themis-*.zip
+          fail_on_unmatched_files: false

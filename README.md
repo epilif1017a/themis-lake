@@ -165,10 +165,10 @@ Two distinct phases:
 
 ### 1. Pull an Ollama model
 
-Any tool-capable model works — `qwen3` and `llama3.1` are both solid.
+Any tool-capable model works — `qwen3.5` is solid.
 
 ```bash
-ollama pull qwen3:8b
+ollama pull qwen3.5:4b
 ```
 
 ### 2. Install the `themis` CLI
@@ -178,6 +178,13 @@ One-time. The installer drops a pre-built binary into `~/.themis/bin` and prints
 ```bash
 curl -fsSL https://raw.githubusercontent.com/epilif1017a/themis-lake/master/cli/install.sh | bash
 ```
+
+> [!WARNING]
+> If `~/.themis/bin` isn't already on your `PATH`, the `themis` command won't be found until you add it. Append this line to your shell rc (`~/.bashrc`, `~/.zshrc`, `~/.config/fish/config.fish`, …) and reopen your terminal:
+>
+> ```bash
+> export PATH="$HOME/.themis/bin:$PATH"
+> ```
 
 Installing from a **private fork**? Export a fine-grained PAT with `Contents: read` on that fork first:
 

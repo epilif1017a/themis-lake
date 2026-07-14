@@ -252,3 +252,12 @@ jobs:
           fi
           git tag -a "$TAG" -m "themis-lake mcp server $VERSION"
           git push origin "$TAG"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve.outputs.tag }}
+          name: themis-lake mcp server ${{ needs.resolve.outputs.version }}
+          body: |
+            Image: `ghcr.io/${{ github.repository }}:v${{ needs.resolve.outputs.version }}`
+          make_latest: "false"

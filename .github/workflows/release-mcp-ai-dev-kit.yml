@@ -242,3 +242,12 @@ jobs:
           fi
           git tag -a "$TAG" -m "ai-dev-kit mcp wrapper $VERSION"
           git push origin "$TAG"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve.outputs.tag }}
+          name: ai-dev-kit mcp wrapper ${{ needs.resolve.outputs.version }}
+          body: |
+            Image: `${{ needs.resolve.outputs.image }}:v${{ needs.resolve.outputs.version }}`
+          make_latest: "false"

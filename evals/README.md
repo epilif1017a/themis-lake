@@ -135,7 +135,7 @@ reproducible.
   full loop, outside promptfoo.
 - **Visual diff UI:** `npx promptfoo view` after `make evals-run`.
 
-  ![promptfoo web UI showing the themis-lake assistant behavior evals results table](./assets/promptfoo-ui.png)
+  ![promptfoo web UI showing the themis-lake assistant behavior evals results table](../assets/promptfoo-ui.png)
 
 - **Dependency failed?** Re-run `bash evals/preflight.sh` (add `--yes` to
   auto-approve installs). Each failure has a distinct exit code:

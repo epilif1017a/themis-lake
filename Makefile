@@ -53,13 +53,14 @@ CLI_CHANGELOG := cli/CHANGELOG.md
 MCP_MANIFEST := mcp-servers/themis-lake/Cargo.toml
 MCP_LOCKFILE := mcp-servers/themis-lake/Cargo.lock
 MCP_CHANGELOG := mcp-servers/themis-lake/CHANGELOG.md
+MCP_PYTHON_DIR := mcp-servers/themis-lake/python
 ADK_DOCKERFILE := mcp-servers/ai-dev-kit/Dockerfile
 
 DEFAULT_BRANCH ?= master
 
 .PHONY: help release-cli release-mcp release-ai-dev-kit \
         cli-test cli-build cli-package \
-        mcp-test mcp-build mcp-dev-build \
+        mcp-test mcp-python-sync mcp-build mcp-dev-build \
         mcp-databricks-build mcp-databricks-package mcp-databricks-smoke \
         mcp-databricks-smoke-remote mcp-databricks-deploy _smoke-handshake \
         require-version require-clean require-on-default require-gh
@@ -243,7 +244,18 @@ cli-package:
 # venv are already present. CI always uses the dev image.
 # ---------------------------------------------------------------------------
 
-mcp-test:
+# The python-backed tools spawn a real interpreter from
+# `$(MCP_PYTHON_DIR)/.venv`, so the test suite needs it present. `uv sync`
+# is idempotent and fast, so we run it unconditionally before the tests to
+# spare contributors the cryptic "python/.venv missing" panic.
+mcp-python-sync:
+	@command -v uv >/dev/null 2>&1 || { \
+	  echo "error: 'uv' not found — install it (https://docs.astral.sh/uv/) so the MCP tests can build $(MCP_PYTHON_DIR)/.venv"; \
+	  exit 1; \
+	}
+	uv sync --directory $(MCP_PYTHON_DIR)
+
+mcp-test: mcp-python-sync
 	cargo test --manifest-path $(MCP_MANIFEST)
 
 mcp-build:

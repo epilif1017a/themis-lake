@@ -5,7 +5,7 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
-rmcp = { version = "1.7.0", features = ["server", "macros", "schemars", "transport-io", "transport-streamable-http-server"] }
+rmcp = { version = "2.0.0", features = ["server", "macros", "schemars", "transport-io", "transport-streamable-http-server"] }
 tokio = { version = "1.52", features = ["macros", "rt-multi-thread", "io-std", "sync", "time", "signal"] }
 axum = "0.8"
 arc-swap = "1.7"
